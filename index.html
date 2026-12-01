@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>
+<body>
+    <h1>Welcome to My Site</h1>
+
+    <script>
+
+(() => {
+  const API_URL = "http://localhost:3000";
+
+  // Generate a permanent visitor ID for this browser.
+  // This remains the same across visits unless browser storage is cleared.
+  function getVisitorId() {
+    let id = localStorage.getItem("visitorId");
+
+    if (!id) {
+      id = `VIS-${crypto.randomUUID()}`;
+      localStorage.setItem("visitorId", id);
+    }
+
+    return id;
+  }
+
+  // Generate one session ID per browser tab.
+  function getSessionId() {
+    let id = sessionStorage.getItem("visitorSessionId");
+
+    if (!id) {
+      id = `VIS-${crypto.randomUUID()}`;
+      sessionStorage.setItem("visitorSessionId", id);
+    }
+
+    return id;
+  }
+
+  const visitorId = getVisitorId();
+  const sessionId = getSessionId();
+
+  const startedAt = Date.now();
+
+  let currentSection = "Home";
+  let sectionStartedAt = Date.now();
+  let lastActivityAt = Date.now();
+  let sentExit = false;
+
+  const sections = [];
+  const clicks = [];
+
+  function getSectionName() {
+    const hash = window.location.hash;
+
+    if (!hash) return "Home";
+
+    const element = document.querySelector(hash);
+
+    if (!element) return hash.slice(1);
+
+    return (
+      element.dataset.trackName ||
+      element.getAttribute("aria-label") ||
+      element.id ||
+      "Unknown section"
+    );
+  }
+
+  function recordSection(name) {
+    if (name === currentSection) return;
+
+    const now = Date.now();
+
+    sections.push({
+      section: currentSection,
+      durationSeconds: Math.round(
+        (now - sectionStartedAt) / 1000
+      )
+    });
+
+    currentSection = name;
+    sectionStartedAt = now;
+    lastActivityAt = now;
+  }
+
+  function sendEvent(endpoint, data) {
+    const body = JSON.stringify(data);
+
+    if (navigator.sendBeacon) {
+      const blob = new Blob([body], {
+        type: "text/plain"
+      });
+
+      return navigator.sendBeacon(
+        `${API_URL}${endpoint}`,
+        blob
+      );
+    }
+
+    return fetch(`${API_URL}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body,
+      keepalive: true
+    }).catch(console.error);
+  }
+
+  // Get the visitor's GPS location.
+  // The visitor must grant permission.
+  function getGPSLocation() {
+    return new Promise(resolve => {
+      if (!navigator.geolocation) {
+        resolve(null);
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        position => {
+          resolve({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude
+          });
+        },
+        () => resolve(null),
+        {
+          enableHighAccuracy: false,
+          timeout: 10000,
+          maximumAge: 300000
+        }
+      );
+    });
+  }
+
+  // Send exactly one entry request from this tracking script.
+  async function startTracking() {
+    const location = await getGPSLocation();
+
+    sendEvent("/visitor-entry", {
+      visitorId,
+      sessionId,
+      browser: navigator.userAgent,
+      location,
+      page: window.location.pathname,
+      startedAt
+    });
+  }
+
+  startTracking();
+
+  // Track jump links and button clicks.
+  document.addEventListener("click", event => {
+    const link = event.target.closest("a");
+    const button = event.target.closest("button");
+
+    if (!link && !button) return;
+
+    lastActivityAt = Date.now();
+
+    const element = link || button;
+
+    const target = link
+      ? link.getAttribute("href") || ""
+      : button.id
+        ? `#${button.id}`
+        : "button";
+
+    const label = (
+      element.innerText ||
+      element.getAttribute("aria-label") ||
+      element.title ||
+      target
+    ).trim().slice(0, 100);
+
+    clicks.push({
+      label,
+      target,
+      time: new Date().toISOString()
+    });
+
+    if (link && target.startsWith("#")) {
+      setTimeout(() => {
+        recordSection(getSectionName());
+      }, 0);
+    }
+  });
+
+  // Detect jump-link navigation.
+  window.addEventListener("hashchange", () => {
+    recordSection(getSectionName());
+  });
+
+  // Update activity time.
+  ["mousemove", "keydown", "scroll", "touchstart"].forEach(
+    eventName => {
+      window.addEventListener(eventName, () => {
+        lastActivityAt = Date.now();
+      }, { passive: true });
+    }
+  );
+
+  // Send final report.
+  function finishSession(reason) {
+    if (sentExit) return;
+
+    sentExit = true;
+
+    const now = Date.now();
+
+    sections.push({
+      section: currentSection,
+      durationSeconds: Math.round(
+        (now - sectionStartedAt) / 1000
+      )
+    });
+
+    sendEvent("/visitor-exit", {
+      sessionId,
+      durationSeconds: Math.round(
+        (now - startedAt) / 1000
+      ),
+      sections,
+      clicks,
+      exitReason: reason,
+      exitTime: new Date().toISOString()
+    });
+  }
+
+  window.addEventListener("pagehide", () => {
+    finishSession("pagehide");
+  });
+
+  // Heartbeat every 30 seconds.
+  setInterval(() => {
+    if (sentExit) return;
+
+    sendEvent("/visitor-heartbeat", {
+      sessionId,
+      lastActivityAt
+    });
+  }, 30000);
+
+  // Expose for testing.
+  window.visitorTracking = {
+    finishSession
+  };
+})();
+
+
+
+    </script>
+</body>
+</html>
