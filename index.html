@@ -10,11 +10,11 @@
 
     <script>
 
+
 (() => {
-  const API_URL = "http://localhost:3000";
+  const API_URL = "https://ug-decorator-server.onrender.com";
 
   // Generate a permanent visitor ID for this browser.
-  // This remains the same across visits unless browser storage is cleared.
   function getVisitorId() {
     let id = localStorage.getItem("visitorId");
 
@@ -51,6 +51,7 @@
   const sections = [];
   const clicks = [];
 
+  // Identify the current section.
   function getSectionName() {
     const hash = window.location.hash;
 
@@ -68,6 +69,7 @@
     );
   }
 
+  // Record time spent in each section.
   function recordSection(name) {
     if (name === currentSection) return;
 
@@ -85,6 +87,7 @@
     lastActivityAt = now;
   }
 
+  // Send events to the backend.
   function sendEvent(endpoint, data) {
     const body = JSON.stringify(data);
 
@@ -109,41 +112,13 @@
     }).catch(console.error);
   }
 
-  // Get the visitor's GPS location.
-  // The visitor must grant permission.
-  function getGPSLocation() {
-    return new Promise(resolve => {
-      if (!navigator.geolocation) {
-        resolve(null);
-        return;
-      }
-
-      navigator.geolocation.getCurrentPosition(
-        position => {
-          resolve({
-            latitude: position.coords.latitude,
-            longitude: position.coords.longitude
-          });
-        },
-        () => resolve(null),
-        {
-          enableHighAccuracy: false,
-          timeout: 10000,
-          maximumAge: 300000
-        }
-      );
-    });
-  }
-
-  // Send exactly one entry request from this tracking script.
-  async function startTracking() {
-    const location = await getGPSLocation();
-
+  // Send visitor entry.
+  // Location is obtained by the backend using ipapi.co.
+  function startTracking() {
     sendEvent("/visitor-entry", {
       visitorId,
       sessionId,
       browser: navigator.userAgent,
-      location,
       page: window.location.pathname,
       startedAt
     });
@@ -151,10 +126,14 @@
 
   startTracking();
 
-  // Track jump links and button clicks.
+  // Track links and buttons.
   document.addEventListener("click", event => {
-    const link = event.target.closest("a");
-    const button = event.target.closest("button");
+    const targetElement = event.target;
+
+    if (!(targetElement instanceof Element)) return;
+
+    const link = targetElement.closest("a");
+    const button = targetElement.closest("button");
 
     if (!link && !button) return;
 
@@ -198,11 +177,11 @@
     eventName => {
       window.addEventListener(eventName, () => {
         lastActivityAt = Date.now();
-      }, { passive: true });
+      }, { passive: true })
     }
   );
 
-  // Send final report.
+  // Send final visitor report.
   function finishSession(reason) {
     if (sentExit) return;
 
@@ -247,8 +226,8 @@
   window.visitorTracking = {
     finishSession
   };
-})();
 
+})();
 
 
     </script>

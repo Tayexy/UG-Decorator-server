@@ -3,57 +3,72 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
+const net = require("net");
 
 const app = express();
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
-const PORT = process.env.PORT || 3000;
+app.set("trust proxy", 1);
 
 app.use(cors());
 
 app.use(express.json({ limit: "32kb" }));
+
+// Support sendBeacon requests, which may arrive as text/plain.
 app.use(express.text({
   type: "text/plain",
   limit: "32kb"
 }));
 
-// Parse JSON sent through navigator.sendBeacon()
 app.use((req, res, next) => {
   if (typeof req.body === "string") {
     try {
       req.body = JSON.parse(req.body);
     } catch {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid JSON data."
-      });
+      req.body = {};
     }
   }
 
   next();
 });
 
-// Active visitor sessions
-const sessions = new Map();
+// --------------------------------------------------
+// CONFIGURATION
+// --------------------------------------------------
 
-// Persistent visitor history
+const PORT = process.env.PORT || 3000;
+
+const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+
+const sessions = new Map();
+const knownVisitors = new Set();
+
 const VISITORS_FILE = path.join(__dirname, "visitors.json");
 
-let knownVisitors = new Set();
+const HEARTBEAT_TIMEOUT = 75 * 1000;
+const EXIT_WAIT_TIME = 20 * 1000;
 
-try {
-  if (fs.existsSync(VISITORS_FILE)) {
-    const saved = JSON.parse(
-      fs.readFileSync(VISITORS_FILE, "utf8")
-    );
+// --------------------------------------------------
+// LOAD SAVED VISITORS
+// --------------------------------------------------
 
-    knownVisitors = new Set(saved);
+function loadVisitors() {
+  try {
+    if (fs.existsSync(VISITORS_FILE)) {
+      const savedVisitors = JSON.parse(
+        fs.readFileSync(VISITORS_FILE, "utf8")
+      );
+
+      if (Array.isArray(savedVisitors)) {
+        savedVisitors.forEach(id => knownVisitors.add(id));
+      }
+    }
+  } catch (error) {
+    console.error("Could not load visitors:", error.message);
   }
-} catch (error) {
-  console.error("Could not load visitor history:", error.message);
 }
 
 function saveVisitors() {
@@ -63,288 +78,389 @@ function saveVisitors() {
       JSON.stringify([...knownVisitors], null, 2)
     );
   } catch (error) {
-    console.error("Could not save visitor history:", error.message);
+    console.error("Could not save visitors:", error.message);
   }
 }
 
-// Send Telegram notification
+loadVisitors();
+
+// --------------------------------------------------
+// BROWSER NAME
+// --------------------------------------------------
+
+function getBrowserName(userAgent) {
+  if (!userAgent) return "Unknown";
+
+  const ua = String(userAgent);
+
+  if (/Edg\//i.test(ua)) return "Edge";
+  if (/OPR\/|Opera/i.test(ua)) return "Opera";
+  if (/Firefox\//i.test(ua)) return "Firefox";
+  if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) {
+    return "Chrome";
+  }
+  if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) {
+    return "Safari";
+  }
+
+  return "Unknown";
+}
+
+// --------------------------------------------------
+// IP-BASED LOCATION USING IPAPI.CO
+// --------------------------------------------------
+
+async function getVisitorLocation(req) {
+  try {
+    // Express gets the visitor IP through Render's proxy.
+    const ip = String(req.ip || "").replace(/^::ffff:/, "");
+
+    if (!ip || !net.isIP(ip)) {
+      return "Location unavailable";
+    }
+
+    // Do not attempt public geolocation for private/local IPs.
+    const isIPv4Private =
+      /^10\./.test(ip) ||
+      /^192\.168\./.test(ip) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+      /^127\./.test(ip);
+
+    const isIPv6Private =
+      ip === "::1" ||
+      /^fc/i.test(ip) ||
+      /^fd/i.test(ip) ||
+      /^fe80:/i.test(ip);
+
+    if (isIPv4Private || isIPv6Private) {
+      return "Location unavailable";
+    }
+
+    const response = await axios.get(
+      `https://ipapi.co/${encodeURIComponent(ip)}/json/`,
+      {
+        timeout: 10000,
+        headers: {
+          "User-Agent": "UGDecoratorVisitorAnalytics/1.0"
+        }
+      }
+    );
+
+    const data = response.data;
+
+    if (
+      !data ||
+      data.error ||
+      data.reserved ||
+      data.bogon
+    ) {
+      return "Location unavailable";
+    }
+
+    const locationParts = [
+      data.city,
+      data.region,
+      data.country_name
+    ].filter(Boolean);
+
+    return locationParts.length
+      ? locationParts.join(", ")
+      : "Location unavailable";
+
+  } catch (error) {
+    console.error("IP location lookup failed:", error.message);
+    return "Location unavailable";
+  }
+}
+
+// --------------------------------------------------
+// TELEGRAM NOTIFICATIONS
+// --------------------------------------------------
+
 async function sendTelegram(message) {
   if (!BOT_TOKEN || !CHAT_ID) {
     throw new Error("Telegram credentials are missing.");
   }
 
-  const response = await fetch(
+  const response = await axios.post(
     `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`,
     {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        chat_id: CHAT_ID,
-        text: message
-      })
+      chat_id: CHAT_ID,
+      text: message
+    },
+    {
+      timeout: 15000
     }
   );
 
-  const result = await response.json();
-
-  if (!response.ok || !result.ok) {
+  if (!response.data.ok) {
     throw new Error("Telegram notification failed.");
   }
 
-  return result;
+  return response.data;
 }
 
-// Clean notification text
-function safeText(value, maxLength = 150) {
-  return String(value || "Unknown")
-    .replace(/[\r\n]+/g, " ")
-    .slice(0, maxLength);
-}
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
 
-// Detect browser name
-function getBrowserName(userAgent) {
-  const ua = String(userAgent || "").toLowerCase();
-
+function getVisitorId(value) {
   if (
-    ua.includes("edg/") ||
-    ua.includes("edga/") ||
-    ua.includes("edgios/")
-  ) return "Edge";
-
-  if (ua.includes("opr/") || ua.includes("opera")) {
-    return "Opera";
-  }
-
-  if (
-    ua.includes("firefox/") ||
-    ua.includes("fxios/")
-  ) return "Firefox";
-
-  if (
-    ua.includes("chrome/") ||
-    ua.includes("crios/")
-  ) return "Chrome";
-
-  if (ua.includes("safari/")) return "Safari";
-
-  return "Unknown";
-}
-
-// Validate visitor ID
-function getVisitorId(req) {
-  const id = safeText(req.body?.visitorId, 100);
-
-  return /^VIS-[a-zA-Z0-9-]+$/.test(id) ? id : null;
-}
-
-// Validate session ID
-function getSessionId(req) {
-  const id = safeText(req.body?.sessionId, 100);
-
-  return /^VIS-[a-zA-Z0-9-]+$/.test(id) ? id : null;
-}
-
-// GPS location cache
-const locationCache = new Map();
-let lastGeocodeRequest = 0;
-
-// Convert GPS coordinates into state and country
-async function getGPSLocation(coordinates) {
-  if (
-    !coordinates ||
-    !Number.isFinite(Number(coordinates.latitude)) ||
-    !Number.isFinite(Number(coordinates.longitude))
+    typeof value !== "string" ||
+    !/^VIS-[a-zA-Z0-9-]+$/.test(value)
   ) {
-    return {
-      state: "Not available",
-      country: "Not available"
-    };
+    return null;
   }
 
-  const latitude = Number(coordinates.latitude);
-  const longitude = Number(coordinates.longitude);
+  return value;
+}
 
+function getSessionId(value) {
   if (
-    latitude < -90 || latitude > 90 ||
-    longitude < -180 || longitude > 180
+    typeof value !== "string" ||
+    !/^VIS-[a-zA-Z0-9-]+$/.test(value)
   ) {
-    return {
-      state: "Not available",
-      country: "Not available"
-    };
+    return null;
   }
 
-  const cacheKey =
-    `${latitude.toFixed(2)},${longitude.toFixed(2)}`;
+  return value;
+}
 
-  if (locationCache.has(cacheKey)) {
-    return locationCache.get(cacheKey);
+function safeText(value, fallback = "Not available") {
+  if (typeof value !== "string" || !value.trim()) {
+    return fallback;
   }
+
+  return value.trim().slice(0, 300);
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+
+  const minutes = Math.floor(total / 60);
+  const remainingSeconds = total % 60;
+
+  if (minutes === 0) {
+    return `${remainingSeconds} seconds`;
+  }
+
+  return `${minutes} minutes ${remainingSeconds} seconds`;
+}
+
+function getLagosTime() {
+  return new Date().toLocaleString("en-NG", {
+    timeZone: "Africa/Lagos",
+    dateStyle: "medium",
+    timeStyle: "short"
+  });
+}
+
+// --------------------------------------------------
+// VISITOR ENTRY MESSAGE
+// --------------------------------------------------
+
+function createEntryMessage(session) {
+  return [
+    "🟢 WEBSITE VISITOR ARRIVED",
+    "",
+    `Visitor: ${session.visitorStatus}`,
+    `Browser: ${session.browser}`,
+    `Location: ${session.location}`,
+    `Page: ${session.page}`,
+    `Time: ${getLagosTime()}`
+  ].join("\n");
+}
+
+// --------------------------------------------------
+// VISITOR EXIT MESSAGE
+// --------------------------------------------------
+
+function createExitMessage(session, reason) {
+  const sections = Array.isArray(session.sections)
+    ? session.sections
+    : [];
+
+  const clicks = Array.isArray(session.clicks)
+    ? session.clicks
+    : [];
+
+  const sectionLines = sections.length
+    ? sections.map(item => {
+        const name = safeText(item.section, "Unnamed section");
+        const duration = formatDuration(item.durationSeconds);
+
+        return `• ${name}: ${duration}`;
+      })
+    : ["• No section activity recorded"];
+
+  const clickLines = clicks.length
+    ? clicks.map(item => {
+        const label = safeText(item.label, "Unnamed click");
+        const target = safeText(item.target, "");
+
+        return target
+          ? `• ${label} (${target})`
+          : `• ${label}`;
+      })
+    : ["• No clicks recorded"];
+
+  return [
+    "🔴 WEBSITE VISITOR LEFT",
+    "",
+    `Visitor: ${session.visitorStatus}`,
+    `Browser: ${session.browser}`,
+    `Location: ${session.location}`,
+    "",
+    `Time spent: ${formatDuration(session.durationSeconds)}`,
+    "",
+    "📍 SECTIONS VISITED",
+    ...sectionLines,
+    "",
+    "🖱️ CLICK ACTIVITY",
+    ...clickLines,
+    "",
+    `Exit reason: ${reason}`,
+    `Time: ${getLagosTime()}`
+  ].join("\n");
+}
+
+// --------------------------------------------------
+// FINALIZE VISITOR SESSION
+// --------------------------------------------------
+
+async function finalizeSession(sessionId, reason) {
+  const session = sessions.get(sessionId);
+
+  if (!session || session.finalizing) {
+    return;
+  }
+
+  session.finalizing = true;
 
   try {
-    // Respect the public service's request rate.
-    const wait = Math.max(
-      0,
-      1100 - (Date.now() - lastGeocodeRequest)
-    );
+    const message = createExitMessage(session, reason);
 
-    if (wait > 0) {
-      await new Promise(resolve => setTimeout(resolve, wait));
-    }
+    await sendTelegram(message);
 
-    lastGeocodeRequest = Date.now();
+    console.log("Exit notification sent:", sessionId);
 
-    const url = new URL(
-      "https://nominatim.openstreetmap.org/reverse"
-    );
-
-    url.searchParams.set("format", "jsonv2");
-    url.searchParams.set("lat", String(latitude));
-    url.searchParams.set("lon", String(longitude));
-    url.searchParams.set("zoom", "10");
-    url.searchParams.set("addressdetails", "1");
-
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent": "WebsiteVisitorTracking/1.0"
-      },
-      signal: AbortSignal.timeout(10000)
-    });
-
-    if (!response.ok) {
-      throw new Error("GPS location lookup failed.");
-    }
-
-    const data = await response.json();
-    const address = data.address || {};
-
-    const location = {
-      state:
-        address.state ||
-        address.region ||
-        address.state_district ||
-        "Not available",
-
-      country: address.country || "Not available"
-    };
-
-    locationCache.set(cacheKey, location);
-
-    return location;
   } catch (error) {
-    console.error("GPS location error:", error.message);
+    console.error(
+      "Exit notification failed:",
+      error.response?.data || error.message
+    );
 
-    return {
-      state: "Not available",
-      country: "Not available"
-    };
+  } finally {
+    sessions.delete(sessionId);
   }
 }
 
-// Home route
+// --------------------------------------------------
+// HOME ROUTE
+// --------------------------------------------------
+
 app.get("/", (req, res) => {
   res.send("Telegram Visitor Tracking Backend is Running!");
 });
 
-// 1. Visitor enters the website
+// --------------------------------------------------
+// VISITOR ENTRY
+// --------------------------------------------------
+
 app.post("/visitor-entry", async (req, res) => {
   try {
-    const visitorId = getVisitorId(req);
-    const sessionId = getSessionId(req);
+    const visitorId = getVisitorId(req.body.visitorId);
+    const sessionId = getSessionId(req.body.sessionId);
 
     if (!visitorId || !sessionId) {
       return res.status(400).json({
         success: false,
-        message: "Invalid visitor or session ID."
+        message: "Invalid visitor ID or session ID."
       });
     }
 
-    // Prevent duplicate entry notifications for the same active session.
-    const existing = sessions.get(sessionId);
-
-    if (existing) {
-      existing.lastSeenAt = Date.now();
-      existing.exitRequested = false;
-      existing.exitAt = null;
-
+    // Prevent duplicate entry notifications.
+    if (sessions.has(sessionId)) {
       return res.json({
         success: true,
-        message: "Existing session continued."
+        message: "Visitor session already exists."
       });
     }
 
-    // Determine whether this browser has visited before.
     const visitorStatus = knownVisitors.has(visitorId)
       ? "RETURNING VISITOR"
       : "NEW VISITOR";
 
-    // Save the visitor immediately to avoid duplicate
-    // NEW VISITOR classifications from simultaneous requests.
     knownVisitors.add(visitorId);
     saveVisitors();
 
+    const browser = getBrowserName(req.body.browser);
+
+    const page = safeText(req.body.page, "/");
+
+    // Get approximate location from the visitor's IP.
+    const location = await getVisitorLocation(req);
+
     const session = {
+      visitorId,
       sessionId,
       visitorStatus,
+      browser,
+      location,
+      page,
       startedAt: Date.now(),
       lastSeenAt: Date.now(),
       exitRequested: false,
       exitAt: null,
-      finalized: false,
-      location: {
-        state: "Not available",
-        country: "Not available"
-      },
-      browser: getBrowserName(req.body.browser),
+      finalizing: false,
+      durationSeconds: 0,
       sections: [],
       clicks: []
     };
 
     sessions.set(sessionId, session);
 
-    // Resolve location from GPS coordinates, not IP.
-    session.location = await getGPSLocation(req.body.location);
+    await sendTelegram(createEntryMessage(session));
 
-    const message = `
-${visitorStatus === "NEW VISITOR" ? "🟢" : "🔵"} ${visitorStatus}
+    console.log("Visitor entry recorded:", sessionId);
 
-🌐 Browser: ${session.browser}
-📍 State: ${session.location.state}
-🌍 Country: ${session.location.country}
-
-🕒 Entry time: ${new Date().toLocaleString("en-GB", {
-      timeZone: "Africa/Lagos"
-    })}
-`;
-
-    await sendTelegram(message);
-
-    console.log(`${visitorStatus}: session recorded`);
-
-    res.json({
+    return res.json({
       success: true,
       visitorStatus,
+      location,
       message: "Visitor entry recorded."
     });
 
   } catch (error) {
-    console.error("Visitor entry error:", error);
+    console.error(
+      "Visitor entry error:",
+      error.response?.data || error.message
+    );
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Could not record visitor entry."
     });
   }
 });
 
-// 2. Visitor heartbeat
-app.post("/visitor-heartbeat", (req, res) => {
-  const sessionId = getSessionId(req);
-  const session = sessionId && sessions.get(sessionId);
+// --------------------------------------------------
+// VISITOR HEARTBEAT
+// --------------------------------------------------
 
-  if (!session || session.finalized) {
+app.post("/visitor-heartbeat", (req, res) => {
+  const sessionId = getSessionId(req.body.sessionId);
+
+  if (!sessionId) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid session ID."
+    });
+  }
+
+  const session = sessions.get(sessionId);
+
+  if (!session) {
     return res.status(404).json({
       success: false,
       message: "Session not found."
@@ -352,39 +468,64 @@ app.post("/visitor-heartbeat", (req, res) => {
   }
 
   session.lastSeenAt = Date.now();
-  session.exitRequested = false;
-  session.exitAt = null;
 
-  res.json({ success: true });
+  return res.json({
+    success: true,
+    message: "Heartbeat received."
+  });
 });
 
-// 3. Visitor exit activity
-app.post("/visitor-exit", (req, res) => {
-  const sessionId = getSessionId(req);
-  const session = sessionId && sessions.get(sessionId);
+// --------------------------------------------------
+// VISITOR EXIT
+// --------------------------------------------------
 
-  if (!session || session.finalized) {
+app.post("/visitor-exit", (req, res) => {
+  const sessionId = getSessionId(req.body.sessionId);
+
+  if (!sessionId) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid session ID."
+    });
+  }
+
+  const session = sessions.get(sessionId);
+
+  if (!session) {
     return res.status(404).json({
       success: false,
       message: "Session not found."
     });
   }
 
+  if (session.exitRequested) {
+    return res.json({
+      success: true,
+      message: "Exit report already received."
+    });
+  }
+
+  session.durationSeconds = Math.max(
+    0,
+    Number(req.body.durationSeconds) ||
+      Math.floor((Date.now() - session.startedAt) / 1000)
+  );
+
   session.sections = Array.isArray(req.body.sections)
     ? req.body.sections.slice(0, 50).map(item => ({
-        section: safeText(item.section, 100),
+        section: safeText(item.section, "Unnamed section"),
         durationSeconds: Math.max(
           0,
-          Math.min(Number(item.durationSeconds) || 0, 86400)
+          Number(item.durationSeconds) || 0
         )
       }))
     : [];
 
   session.clicks = Array.isArray(req.body.clicks)
     ? req.body.clicks.slice(0, 100).map(item => ({
-        label: safeText(item.label, 100),
-        target: safeText(item.target, 150),
-        time: safeText(item.time, 50)
+        label: safeText(item.label, "Unnamed click"),
+        target: safeText(item.target, ""),
+        time: safeText(item.time, "")
       }))
     : [];
 
@@ -392,96 +533,46 @@ app.post("/visitor-exit", (req, res) => {
   session.exitAt = Date.now();
   session.lastSeenAt = Date.now();
 
-  res.json({
+  console.log("Visitor exit received:", sessionId);
+
+  return res.json({
     success: true,
     message: "Exit report received."
   });
 });
 
-// Send visitor's final report
-async function finalizeSession(sessionId, reason) {
-  const session = sessions.get(sessionId);
+// --------------------------------------------------
+// AUTOMATIC SESSION MONITOR
+// --------------------------------------------------
 
-  if (!session || session.finalized) return;
-
-  session.finalized = true;
-
-  const duration = Math.max(
-    0,
-    Math.round((Date.now() - session.startedAt) / 1000)
-  );
-
-  const minutes = Math.floor(duration / 60);
-  const seconds = duration % 60;
-
-  const sectionReport = session.sections.length
-    ? session.sections.map(item =>
-        `• ${item.section}: ${item.durationSeconds}s`
-      ).join("\n")
-    : "No section details received.";
-
-  const clickReport = session.clicks.length
-    ? session.clicks.slice(0, 15).map((item, index) =>
-        `${index + 1}. ${item.label} (${item.target})`
-      ).join("\n")
-    : "No click details received.";
-
-  const message = `
-🔴 VISITOR SESSION SUMMARY
-
-👤 Visitor: ${session.visitorStatus}
-🌐 Browser: ${session.browser}
-📍 State: ${session.location.state}
-🌍 Country: ${session.location.country}
-
-⏱ Total time: ${minutes}m ${seconds}s
-
-📄 SECTION ACTIVITY
-${sectionReport}
-
-🖱 CLICK ACTIVITY
-${clickReport}
-
-🚪 Exit reason: ${reason}
-
-🕒 Exit time: ${new Date().toLocaleString("en-GB", {
-    timeZone: "Africa/Lagos"
-  })}
-`;
-
-  try {
-    await sendTelegram(message);
-    console.log("Visitor summary sent.");
-  } catch (error) {
-    console.error("Summary notification failed:", error);
-  } finally {
-    sessions.delete(sessionId);
-  }
-}
-
-// Automatic exit detection
 setInterval(() => {
   const now = Date.now();
 
   for (const [sessionId, session] of sessions.entries()) {
+    // Give the browser time to finish sending its exit report.
     if (
       session.exitRequested &&
       session.exitAt &&
-      now - session.exitAt >= 20000
+      now - session.exitAt >= EXIT_WAIT_TIME
     ) {
       finalizeSession(sessionId, "Visitor left website");
-    } else if (
-      now - session.lastSeenAt >= 75000
+      continue;
+    }
+
+    // Detect visitors who disappear without sending an exit report.
+    if (
+      !session.exitRequested &&
+      now - session.lastSeenAt >= HEARTBEAT_TIMEOUT
     ) {
-      finalizeSession(
-        sessionId,
-        "Visitor became inactive or disconnected"
-      );
+      finalizeSession(sessionId, "Connection lost or browser closed");
     }
   }
 }, 15000);
 
-// Start server
+// --------------------------------------------------
+// SERVER
+// --------------------------------------------------
+
 app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
