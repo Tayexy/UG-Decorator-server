@@ -291,8 +291,6 @@ function createEntryMessage(session) {
   return (
     `🟢 WEBSITE VISITOR ENTRY\n\n` +
     `Status: ${status}\n` +
-    `Visitor ID: ${session.visitorId}\n` +
-    `Session ID: ${session.sessionId}\n\n` +
     `📍 Location: ${formatLocation(session.location)}\n` +
     `🌐 Browser: ${session.browser}\n` +
     `📄 Page: ${session.page}\n` +
@@ -337,8 +335,6 @@ function createExitMessage(session) {
 
   return (
     `🔴 WEBSITE VISITOR EXIT\n\n` +
-    `Visitor ID: ${session.visitorId}\n` +
-    `Session ID: ${session.sessionId}\n\n` +
     `📍 Location: ${formatLocation(session.location)}\n` +
     `🌐 Browser: ${session.browser}\n` +
     `📄 Entry page: ${session.page}\n` +
@@ -383,8 +379,6 @@ app.get("/", (req, res) => {
 app.post("/visitor-entry", async (req, res) => {
   try {
     const {
-      visitorId,
-      sessionId,
       browser,
       page,
       startedAt,
@@ -425,8 +419,6 @@ app.post("/visitor-entry", async (req, res) => {
       normalizeLocation(location);
 
     const session = {
-      visitorId,
-      sessionId,
       visitorStatus,
       browser: getBrowserName(browser),
       page: safeText(page || "/", 200),
