@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const express = require("express");
@@ -96,9 +95,11 @@ function getBrowserName(userAgent) {
   if (/Edg\//i.test(ua)) return "Edge";
   if (/OPR\/|Opera/i.test(ua)) return "Opera";
   if (/Firefox\//i.test(ua)) return "Firefox";
+
   if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) {
     return "Chrome";
   }
+
   if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) {
     return "Safari";
   }
@@ -112,20 +113,37 @@ function getBrowserName(userAgent) {
 
 async function getVisitorLocation(req) {
   try {
-    // Express gets the visitor IP through Render's proxy.
-    const ip = String(req.ip || "").replace(/^::ffff:/, "");
+    // Express resolves the client IP using Render's forwarded headers.
+    const ip = String(req.ip || "")
+      .replace(/^::ffff:/i, "")
+      .trim();
+
+    // Diagnostic logs: check these in Render Logs after a real visit.
+    console.log(
+      "Visitor IP detected:",
+      ip
+        ? `valid ${net.isIP(ip) === 4 ? "IPv4" : "IPv6"}`
+        : "missing/empty"
+    );
+
+    console.log(
+      "Forwarded IP header present:",
+      Boolean(req.headers["x-forwarded-for"])
+    );
 
     if (!ip || !net.isIP(ip)) {
+      console.error("Invalid or missing visitor IP received by backend.");
       return "Location unavailable";
     }
 
-    // Do not attempt public geolocation for private/local IPs.
+    // Detect private/local IPv4 addresses.
     const isIPv4Private =
       /^10\./.test(ip) ||
       /^192\.168\./.test(ip) ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
       /^127\./.test(ip);
 
+    // Detect local/private IPv6 addresses.
     const isIPv6Private =
       ip === "::1" ||
       /^fc/i.test(ip) ||
@@ -133,14 +151,16 @@ async function getVisitorLocation(req) {
       /^fe80:/i.test(ip);
 
     if (isIPv4Private || isIPv6Private) {
+      console.error("Visitor IP is private/local; cannot geolocate.");
       return "Location unavailable";
     }
 
     const response = await axios.get(
       `https://ipapi.co/${encodeURIComponent(ip)}/json/`,
       {
-        timeout: 10000,
+        timeout: 15000,
         headers: {
+          Accept: "application/json",
           "User-Agent": "UGDecoratorVisitorAnalytics/1.0"
         }
       }
@@ -148,27 +168,44 @@ async function getVisitorLocation(req) {
 
     const data = response.data;
 
-    if (
-      !data ||
-      data.error ||
-      data.reserved ||
-      data.bogon
-    ) {
+    if (!data || data.error || data.reserved || data.bogon) {
+      console.error(
+        "ipapi returned an error or unusable result:",
+        data
+      );
+
       return "Location unavailable";
     }
+
+    console.log("ipapi location result:", {
+      city: data.city,
+      region: data.region,
+      country: data.country_name,
+      country_code: data.country_code
+    });
 
     const locationParts = [
       data.city,
       data.region,
       data.country_name
-    ].filter(Boolean);
+    ].filter(
+      value => typeof value === "string" && value.trim()
+    );
 
-    return locationParts.length
-      ? locationParts.join(", ")
-      : "Location unavailable";
+    if (locationParts.length === 0) {
+      console.error("ipapi returned no usable location fields:", data);
+      return "Location unavailable";
+    }
+
+    return locationParts.join(", ");
 
   } catch (error) {
-    console.error("IP location lookup failed:", error.message);
+    console.error("IP location lookup failed:", {
+      message: error.message,
+      status: error.response?.status,
+      response: error.response?.data
+    });
+
     return "Location unavailable";
   }
 }
@@ -235,7 +272,10 @@ function safeText(value, fallback = "Not available") {
 }
 
 function formatDuration(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const total = Math.max(
+    0,
+    Math.floor(Number(seconds) || 0)
+  );
 
   const minutes = Math.floor(total / 60);
   const remainingSeconds = total % 60;
@@ -286,8 +326,14 @@ function createExitMessage(session, reason) {
 
   const sectionLines = sections.length
     ? sections.map(item => {
-        const name = safeText(item.section, "Unnamed section");
-        const duration = formatDuration(item.durationSeconds);
+        const name = safeText(
+          item.section,
+          "Unnamed section"
+        );
+
+        const duration = formatDuration(
+          item.durationSeconds
+        );
 
         return `• ${name}: ${duration}`;
       })
@@ -295,7 +341,11 @@ function createExitMessage(session, reason) {
 
   const clickLines = clicks.length
     ? clicks.map(item => {
-        const label = safeText(item.label, "Unnamed click");
+        const label = safeText(
+          item.label,
+          "Unnamed click"
+        );
+
         const target = safeText(item.target, "");
 
         return target
@@ -513,7 +563,10 @@ app.post("/visitor-exit", (req, res) => {
 
   session.sections = Array.isArray(req.body.sections)
     ? req.body.sections.slice(0, 50).map(item => ({
-        section: safeText(item.section, "Unnamed section"),
+        section: safeText(
+          item.section,
+          "Unnamed section"
+        ),
         durationSeconds: Math.max(
           0,
           Number(item.durationSeconds) || 0
@@ -523,7 +576,10 @@ app.post("/visitor-exit", (req, res) => {
 
   session.clicks = Array.isArray(req.body.clicks)
     ? req.body.clicks.slice(0, 100).map(item => ({
-        label: safeText(item.label, "Unnamed click"),
+        label: safeText(
+          item.label,
+          "Unnamed click"
+        ),
         target: safeText(item.target, ""),
         time: safeText(item.time, "")
       }))
@@ -555,7 +611,11 @@ setInterval(() => {
       session.exitAt &&
       now - session.exitAt >= EXIT_WAIT_TIME
     ) {
-      finalizeSession(sessionId, "Visitor left website");
+      finalizeSession(
+        sessionId,
+        "Visitor left website"
+      );
+
       continue;
     }
 
@@ -564,7 +624,10 @@ setInterval(() => {
       !session.exitRequested &&
       now - session.lastSeenAt >= HEARTBEAT_TIMEOUT
     ) {
-      finalizeSession(sessionId, "Connection lost or browser closed");
+      finalizeSession(
+        sessionId,
+        "Connection lost or browser closed"
+      );
     }
   }
 }, 15000);
